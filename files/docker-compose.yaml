@@ -1,0 +1,12 @@
+version: '2'
+services:
+  openvpn:
+    cap_add:
+      - NET_ADMIN
+    image: ${OPENVPN_IMAGE:-kylemanna/openvpn}
+    container_name: ${OPENVPN_CONTAINER_NAME:-openvpn}
+    ports:
+      - "${OPENVPN_PORT:-3000}:1194/udp"
+    restart: always
+    volumes:
+      - ${OPENVPN_VOLUME_DIR:-/mnt/market_place/volumes/openvpn}:/etc/openvpn
