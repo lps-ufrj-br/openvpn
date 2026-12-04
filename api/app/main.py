@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Optional
+import inspect
+from typing import Any, Dict, Optional
 
 from fastapi import Depends, FastAPI, Path as PathParam, Query, Request, status
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -89,6 +90,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     redoc_url = "/redoc" if cfg.enable_docs else None
     openapi_url = "/openapi.json" if cfg.enable_docs else None
 
+    extra_kwargs: Dict[str, Any] = {}
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        extra_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
+
     application = FastAPI(
         title="LPS / UFRJ — OpenVPN Management API",
         summary="FastAPI + Pydantic v2 REST sidecar for managing OpenVPN client certificates, profiles, and backups.",
@@ -102,6 +107,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         docs_url=docs_url,
         redoc_url=redoc_url,
         openapi_url=openapi_url,
+        **extra_kwargs,
     )
 
     if settings is not None:
