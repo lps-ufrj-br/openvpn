@@ -23,7 +23,7 @@ C_CYAN   := \033[36m
 # Export config.env safely before running Compose / REST commands
 LOAD_ENV = set -a; [ -f $(CONFIG_ENV) ] && source $(CONFIG_ENV); set +a
 
-.PHONY: help check-root install network base docker init-openvpn setup-tools resolv motd reboot \
+.PHONY: help check-root configure-env install network base docker init-openvpn setup-tools resolv motd reboot \
         up down restart status logs api-keygen api-build api-up api-down api-logs \
         health list dump-json backup test-api test-all test-step test-shell
 
@@ -32,7 +32,8 @@ help: ## Display this help menu
 	@echo "🔐 LPS OpenVPN Server & FastAPI REST Sidecar (Debian 13 Trixie)"
 	@echo "=============================================================================="
 	@echo "🚀 Installation (Debian 13 — configured via $(CONFIG_ENV)):"
-	@printf "  $(C_CYAN)%-20s$(C_RESET) %s\n" "install" "Run steps 1-3 + setup-tools (network, base, docker, tools)"
+	@printf "  $(C_CYAN)%-20s$(C_RESET) %s\n" "install" "Full end-to-end interactive setup (config, token.key, steps 1-5 & docker up)"
+	@printf "  $(C_CYAN)%-20s$(C_RESET) %s\n" "configure-env" "Interactive assistant for config.env & API key (writes ./token.key)"
 	@printf "  $(C_GREEN)%-20s$(C_RESET) %s\n" "network" "[Step 1] Static IP, hostname & persistent DNS (chattr +i)"
 	@printf "  $(C_GREEN)%-20s$(C_RESET) %s\n" "base" "[Step 2] Locales, NTP, resilient NFS, UFW & MOTD"
 	@printf "  $(C_GREEN)%-20s$(C_RESET) %s\n" "docker" "[Step 3] Docker CE + Docker Compose v2 plugin"
@@ -73,13 +74,62 @@ check-root:
 		exit 1; \
 	fi
 
-install: check-root ## Run Steps 1-3 + setup-tools (Debian 13)
-	@echo "🚀 Starting OpenVPN Server Setup (Debian 13 Trixie)..."
+configure-env: ## Interactive configuration assistant (updates config.env & writes ./token.key)
+	@bash $(SCRIPTS_DIR)/00_configure_env.sh
+
+install: check-root ## End-to-end interactive installation (config + token.key + steps 1-5 + Docker up + health check)
+	@echo "🚀 Starting End-to-End OpenVPN Server & REST API Setup (Debian 13 Trixie)..."
+	@bash $(SCRIPTS_DIR)/00_configure_env.sh
+	@echo ""
+	@read -r -p "[?] Proceed with full installation and start Docker containers? [Y/n]: " go; \
+	if [[ "$${go:-Y}" =~ ^[nN]([oO])?$$ ]]; then \
+		echo "Aborted by user. Your configuration remains saved in $(CONFIG_ENV) and token.key."; \
+		exit 0; \
+	fi
 	@AUTO_REBOOT=false bash $(SCRIPTS_DIR)/01_setup_network.sh
 	@AUTO_REBOOT=false bash $(SCRIPTS_DIR)/02_install_base.sh
 	@AUTO_REBOOT=false bash $(SCRIPTS_DIR)/03_install_docker.sh
+	@$(LOAD_ENV); \
+	VOL_DIR="$${OPENVPN_VOLUME_DIR:-/mnt/market_place/volumes/openvpn}"; \
+	if [ -f "$${VOL_DIR}/pki/ca.crt" ]; then \
+		echo "✅ Existing OpenVPN PKI detected at $${VOL_DIR}/pki — preserved intact!"; \
+	else \
+		echo "⚠️  No existing OpenVPN PKI found at $${VOL_DIR}/pki/ca.crt."; \
+		read -r -p "[?] Initialize a brand-new PKI now (scripts/04_install_openvpn.sh)? [y/N]: " init_pki; \
+		if [[ "$${init_pki:-N}" =~ ^[yY]([eE][sS])?$$ ]]; then \
+			bash $(SCRIPTS_DIR)/04_install_openvpn.sh; \
+		else \
+			echo "⏭️  Skipping PKI init (ensure NFS volume is mounted or run 'sudo make init-openvpn' later)."; \
+		fi; \
+	fi
 	@bash $(SCRIPTS_DIR)/05_setup_tools.sh
-	@echo "✅ Installation complete! Set OPENVPN_API_KEY in $(CONFIG_ENV), run 'sudo make setup-tools', then 'make up'."
+	@$(LOAD_ENV); \
+	COMPOSE_BIN=$$(docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose"); \
+	CF="$${COMPOSE_FILE:-$(COMPOSE_FILE)}"; \
+	echo "🐳 Building and starting OpenVPN + REST API containers..."; \
+	$$COMPOSE_BIN -f "$$CF" up -d --build; \
+	echo "🩺 Waiting for openvpn-api health check (http://127.0.0.1:$${OPENVPN_API_PORT:-8080}/health)..."; \
+	READY=0; \
+	for i in $$(seq 1 15); do \
+		if curl -fsS "http://127.0.0.1:$${OPENVPN_API_PORT:-8080}/health" >/dev/null 2>&1; then \
+			READY=1; break; \
+		fi; \
+		sleep 1; \
+	done; \
+	echo ""; \
+	$$COMPOSE_BIN -f "$$CF" ps; \
+	echo ""; \
+	if [ "$$READY" -eq 1 ]; then \
+		/usr/local/sbin/vpn-user health || true; \
+	else \
+		echo "⚠️  openvpn-api did not answer /health within 15s (check: make api-logs)."; \
+	fi; \
+	echo "=============================================================================="; \
+	echo "🎉 End-to-End OpenVPN + REST API Installation Complete!"; \
+	echo "   • Swagger Docs : http://$${OPENVPN_API_BIND:-127.0.0.1}:$${OPENVPN_API_PORT:-8080}/docs"; \
+	echo "   • API Key File : $$(pwd)/token.key (chmod 0600 — copy & remove after saving)"; \
+	echo "   • Local CLI    : vpn-user health | vpn-user list | vpn-user create first.last"; \
+	echo "=============================================================================="
 
 network: check-root ## [Step 1] Static network, hostname & persistent DNS
 	@bash $(SCRIPTS_DIR)/01_setup_network.sh

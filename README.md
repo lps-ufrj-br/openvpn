@@ -57,21 +57,17 @@ openvpn/
 
 ## Installation (Debian 13 Trixie)
 
+Run the interactive end-to-end installer (prompts for hostname/IP, NFS volume path, REST API port, auto-generates `OPENVPN_API_KEY` if missing, saves `./token.key` with `chmod 0600`, provisions Steps 1–5, checks existing PKI, builds and starts both containers, and runs `/health`):
+
 ```bash
-# 1. Generate a strong API key and add OPENVPN_API_KEY (and optional OPENVPN_CA_PASS) to config.env
-make api-keygen
-vim config.env
-
-# 2. Provision the Debian 13 server (network + base + docker + CLI tools)
 sudo make install
-sudo reboot
+```
 
-# 3. (ONLY for brand-new deployments without existing PKI)
-sudo make init-openvpn
+Or configure / rotate `config.env` + `./token.key` at any time without reinstalling packages:
 
-# 4. Build and start both `openvpn` and `openvpn-api`
-make up
-make status
+```bash
+make configure-env
+sudo make setup-tools && make api-up
 ```
 
 ---
