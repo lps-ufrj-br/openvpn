@@ -1,12 +1,37 @@
-version: '2'
 services:
   openvpn:
-    cap_add:
-      - NET_ADMIN
     image: ${OPENVPN_IMAGE:-kylemanna/openvpn}
     container_name: ${OPENVPN_CONTAINER_NAME:-openvpn}
+    cap_add:
+      - NET_ADMIN
     ports:
       - "${OPENVPN_PORT:-3000}:1194/udp"
-    restart: always
+    restart: unless-stopped
     volumes:
       - ${OPENVPN_VOLUME_DIR:-/mnt/market_place/volumes/openvpn}:/etc/openvpn
+
+  openvpn-api:
+    build:
+      context: ../api
+      dockerfile: Dockerfile
+    image: ${OPENVPN_API_IMAGE:-lps-openvpn-api:latest}
+    container_name: ${OPENVPN_API_CONTAINER_NAME:-openvpn-api}
+    restart: unless-stopped
+    depends_on:
+      - openvpn
+    ports:
+      - "${OPENVPN_API_BIND:-127.0.0.1}:${OPENVPN_API_PORT:-8080}:8080"
+    environment:
+      OPENVPN_API_KEY: "${OPENVPN_API_KEY:-}"
+      OPENVPN_CA_PASS: "${OPENVPN_CA_PASS:-}"
+      OPENVPN_API_DOCS: "${OPENVPN_API_DOCS:-true}"
+      OPENVPN_DIR: "/etc/openvpn"
+      OPENVPN_BACKUP_DIR: "/backups"
+    volumes:
+      - ${OPENVPN_VOLUME_DIR:-/mnt/market_place/volumes/openvpn}:/etc/openvpn
+      - ${OPENVPN_BACKUP_DIR:-/mnt/market_place/backups/openvpn}:/backups
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

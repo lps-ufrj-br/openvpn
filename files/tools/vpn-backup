@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-vpn-backup: Backup and restore the OpenVPN PKI/config volume (/mnt/market_place/volumes/openvpn).
-Built with Typer, Rich (tables & formatted output), Pydantic, and full typing.
-Compatible with Python 3.9+ (Debian 11 Bullseye and newer).
+vpn-backup: Backup (via REST API or local fallback) and local disaster-recovery restore
+for the OpenVPN PKI/config volume (/mnt/market_place/volumes/openvpn).
+Built with Typer, Rich, Pydantic, and typing.
 """
 
 import hashlib
@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,42 +21,32 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 from rich.table import Table
 
+_SCRIPT_PATH = Path(__file__).resolve()
+for _candidate in (
+    _SCRIPT_PATH.parent.parent.parent / "client",
+    Path("/usr/local/lib/lps-openvpn"),
+):
+    if (_candidate / "openvpn_client").is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from openvpn_client.client import OpenVPNAPIError, OpenVPNClient, load_env_file_defaults
+
 app = typer.Typer(
     name="vpn-backup",
-    help="Backup and restore the OpenVPN PKI & configuration volume.",
+    help="Backup (REST API or local) and restore the OpenVPN PKI & configuration volume.",
     context_settings={"help_option_names": ["-h", "--help"]},
+    no_args_is_help=True,
     add_completion=False,
 )
 console = Console()
 err_console = Console(stderr=True)
 
-def _load_env_defaults() -> Dict[str, str]:
-    env_vars: Dict[str, str] = {}
-    for candidate in (Path("/etc/lps-openvpn/.env"), Path("config.env")):
-        if candidate.is_file():
-            for raw in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                v = v.strip().strip('"').strip("'")
-                if "${" not in v:
-                    env_vars.setdefault(k.strip(), v)
-    return env_vars
-
-
-_ENV_DEFAULTS = _load_env_defaults()
+_ENV_DEFAULTS = load_env_file_defaults()
 DEFAULT_VOLUME_DIR = Path(
-    os.environ.get(
-        "OPENVPN_VOLUME_DIR",
-        _ENV_DEFAULTS.get("OPENVPN_VOLUME_DIR", "/mnt/market_place/volumes/openvpn"),
-    )
+    os.environ.get("OPENVPN_VOLUME_DIR", _ENV_DEFAULTS.get("OPENVPN_VOLUME_DIR", "/mnt/market_place/volumes/openvpn"))
 )
 DEFAULT_BACKUP_DIR = Path(
-    os.environ.get(
-        "OPENVPN_BACKUP_DIR",
-        _ENV_DEFAULTS.get("OPENVPN_BACKUP_DIR", "/mnt/market_place/backups/openvpn"),
-    )
+    os.environ.get("OPENVPN_BACKUP_DIR", _ENV_DEFAULTS.get("OPENVPN_BACKUP_DIR", "/mnt/market_place/backups/openvpn"))
 )
 DEFAULT_COMPOSE_PATHS: List[Path] = [
     Path("files/docker-compose.yaml"),
@@ -72,220 +63,201 @@ class BackupMetadata(BaseModel):
     sha256: str
 
 
-class BackupEntry(BaseModel):
-    archive: str
-    size_bytes: int
-    modified_utc: str
-    sha256: Optional[str] = None
-
-
-class BackupListResult(BaseModel):
-    backup_dir: str
-    count: int
-    backups: List[BackupEntry] = Field(default_factory=list)
-
-
-def model_to_dict(model: BaseModel) -> Dict[str, Any]:
+def _dump_json(model: Any) -> str:
     if hasattr(model, "model_dump"):
-        return model.model_dump()
-    return model.dict()
+        return json.dumps(model.model_dump(mode="json"), indent=2)
+    return json.dumps(model, indent=2)
 
 
-def model_to_json(model: BaseModel, indent: int = 2) -> str:
-    return json.dumps(model_to_dict(model), indent=indent)
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def check_root() -> None:
-    if os.geteuid() != 0:
-        err_console.print("[bold red]Error:[/bold red] This command must be executed as root (or with sudo).")
-        raise typer.Exit(code=1)
-
-
-def detect_compose_cmd() -> Optional[List[str]]:
-    if shutil.which("docker-compose"):
-        return ["docker-compose"]
+def detect_compose_cmd() -> List[str]:
     if shutil.which("docker"):
         res = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True)
         if res.returncode == 0:
             return ["docker", "compose"]
-    return None
+    if shutil.which("docker-compose"):
+        return ["docker-compose"]
+    return []
 
 
 def resolve_compose_file(explicit: Optional[str]) -> Optional[Path]:
     if explicit:
         p = Path(explicit)
         return p.resolve() if p.is_file() else None
-    env_path = os.environ.get("OPENVPN_COMPOSE_FILE")
-    if env_path and Path(env_path).is_file():
-        return Path(env_path).resolve()
     for candidate in DEFAULT_COMPOSE_PATHS:
         if candidate.is_file():
             return candidate.resolve()
     return None
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 @app.command("dump")
 def dump_backup(
-    source: Path = typer.Option(DEFAULT_VOLUME_DIR, "-s", "--source", help="Source OpenVPN volume directory"),
-    output_dir: Path = typer.Option(DEFAULT_BACKUP_DIR, "-o", "--output-dir", help="Destination backup directory"),
-    as_json: bool = typer.Option(False, "--json", help="Print backup metadata as JSON"),
+    local: bool = typer.Option(False, "--local", help="Archive volume directly on local filesystem instead of calling REST API"),
+    source_dir: Path = typer.Option(DEFAULT_VOLUME_DIR, "-s", "--source-dir", help="Local volume dir (used with --local)"),
+    output_dir: Path = typer.Option(DEFAULT_BACKUP_DIR, "-o", "--output-dir", help="Local backup dir (used with --local)"),
+    as_json: bool = typer.Option(False, "--json", help="Output backup metadata as JSON"),
+    url: Optional[str] = typer.Option(None, "--url", help="OpenVPN API base URL"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key"),
+    insecure: bool = typer.Option(False, "--insecure", help="Skip TLS verification"),
 ) -> None:
-    """Create a timestamped tar.gz backup with SHA256 checksum and JSON metadata."""
-    check_root()
+    """Create a timestamped tar.gz backup with SHA256 checksum (via REST API by default, or --local)."""
+    if not local:
+        try:
+            with OpenVPNClient.from_env(base_url=url, api_key=api_key, verify_ssl=not insecure) as client:
+                rec = client.create_backup()
+            if as_json:
+                print(_dump_json(rec))
+            else:
+                console.print(f"[bold green]✔[/bold green] Backup created via REST API -> [cyan]{rec.archive}[/cyan]")
+                console.print(f"  Size   : {rec.size_bytes:,} bytes")
+                console.print(f"  SHA256 : [yellow]{rec.sha256}[/yellow]")
+            return
+        except OpenVPNAPIError as exc:
+            err_console.print(f"[bold red]API Error ({exc.status_code} {exc.error_code}):[/bold red] {exc.detail}")
+            raise typer.Exit(code=1)
+        except Exception as exc:
+            err_console.print(f"[bold yellow]Notice:[/bold yellow] REST API unavailable ({exc}); use --local for direct filesystem backup.")
+            raise typer.Exit(code=1)
 
-    if not source.is_dir():
-        err_console.print(f"[bold red]Error:[/bold red] OpenVPN volume directory not found: {source}")
+    if not source_dir.is_dir():
+        err_console.print(f"[bold red]Error:[/bold red] OpenVPN volume directory not found: {source_dir}")
         raise typer.Exit(code=1)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    archive_path = output_dir / f"openvpn-backup-{ts}.tar.gz"
-    meta_path = output_dir / f"openvpn-backup-{ts}.json"
-
-    if not as_json:
-        console.print(f"[bold blue]Creating backup of[/bold blue] {source} -> [cyan]{archive_path}[/cyan]...")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    archive_path = output_dir / f"openvpn-backup-{stamp}.tar.gz"
+    meta_path = archive_path.with_suffix(".json")
 
     with tarfile.open(archive_path, "w:gz") as tar:
-        tar.add(source, arcname=".")
+        tar.add(source_dir, arcname=source_dir.name)
     os.chmod(archive_path, 0o600)
 
-    metadata = BackupMetadata(
-        source_dir=str(source.resolve()),
+    meta = BackupMetadata(
+        source_dir=str(source_dir.resolve()),
         archive=str(archive_path.resolve()),
         size_bytes=archive_path.stat().st_size,
-        sha256=sha256_file(archive_path),
+        sha256=compute_sha256(archive_path),
     )
-    meta_path.write_text(model_to_json(metadata) + "\n", encoding="utf-8")
+    meta_path.write_text(_dump_json(meta) + "\n", encoding="utf-8")
     os.chmod(meta_path, 0o600)
 
     if as_json:
-        print(model_to_json(metadata))
+        print(_dump_json(meta))
     else:
-        table = Table(title="OpenVPN Backup Created")
-        table.add_column("Field", style="bold")
-        table.add_column("Value", style="cyan")
-        table.add_row("Archive", metadata.archive)
-        table.add_row("Metadata", str(meta_path.resolve()))
-        table.add_row("Size (bytes)", f"{metadata.size_bytes:,}")
-        table.add_row("SHA256", metadata.sha256)
-        console.print(table)
+        console.print(f"[bold green]✔[/bold green] Local backup created -> [cyan]{archive_path}[/cyan]")
+        console.print(f"  Size   : {meta.size_bytes:,} bytes")
+        console.print(f"  SHA256 : [yellow]{meta.sha256}[/yellow]")
 
 
 @app.command("list")
 def list_backups(
-    backup_dir: Path = typer.Option(DEFAULT_BACKUP_DIR, "-d", "--backup-dir", help="Backup directory to inspect"),
-    as_json: bool = typer.Option(False, "--json", help="Output backup inventory as JSON"),
+    local: bool = typer.Option(False, "--local", help="List directly from local filesystem instead of REST API"),
+    backup_dir: Path = typer.Option(DEFAULT_BACKUP_DIR, "-d", "--backup-dir", help="Local backup dir (used with --local)"),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+    url: Optional[str] = typer.Option(None, "--url", help="OpenVPN API base URL"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key"),
+    insecure: bool = typer.Option(False, "--insecure", help="Skip TLS verification"),
 ) -> None:
     """List available OpenVPN backup archives."""
-    items: List[BackupEntry] = []
-    if backup_dir.is_dir():
-        for arc in sorted(backup_dir.glob("openvpn-backup-*.tar.gz"), reverse=True):
-            stat = arc.stat()
-            meta_file = arc.with_suffix("").with_suffix(".json")
-            sha: Optional[str] = None
-            if meta_file.is_file():
-                try:
-                    sha = json.loads(meta_file.read_text(encoding="utf-8")).get("sha256")
-                except Exception:
-                    pass
-            items.append(
-                BackupEntry(
-                    archive=str(arc),
-                    size_bytes=stat.st_size,
-                    modified_utc=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
-                    sha256=sha,
-                )
-            )
+    if not local:
+        try:
+            with OpenVPNClient.from_env(base_url=url, api_key=api_key, verify_ssl=not insecure) as client:
+                res = client.list_backups()
+            if as_json:
+                print(_dump_json(res))
+                return
+            if not res.backups:
+                console.print(f"[yellow]No backups found in {res.backup_dir}.[/yellow]")
+                return
+            table = Table(title=f"OpenVPN Backups ({res.backup_dir})")
+            table.add_column("Archive", style="cyan bold")
+            table.add_column("Size", justify="right", style="white")
+            table.add_column("Created (UTC)", style="green")
+            table.add_column("SHA256", style="dim")
+            for b in res.backups:
+                table.add_row(b.filename, f"{b.size_bytes:,} B", b.created_at, (b.sha256 or "-")[:16] + ("…" if b.sha256 else ""))
+            console.print(table)
+            return
+        except Exception as exc:
+            err_console.print(f"[bold red]Error querying REST API:[/bold red] {exc} (try --local)")
+            raise typer.Exit(code=1)
 
-    result = BackupListResult(backup_dir=str(backup_dir), count=len(items), backups=items)
+    if not backup_dir.is_dir():
+        console.print(f"[yellow]Backup directory does not exist: {backup_dir}[/yellow]")
+        return
+
+    archives = sorted(backup_dir.glob("openvpn-backup-*.tar.gz"), reverse=True)
     if as_json:
-        print(model_to_json(result))
+        print(json.dumps([str(a) for a in archives], indent=2))
         return
-
-    if not items:
-        console.print(f"[yellow]No OpenVPN backups found in {backup_dir}.[/yellow]")
-        return
-
-    table = Table(title=f"OpenVPN Backups ({backup_dir})")
-    table.add_column("Modified (UTC)", style="white")
-    table.add_column("Size", justify="right", style="green")
-    table.add_column("Archive", style="cyan")
-    table.add_column("SHA256 (prefix)", style="dim")
-
-    for entry in items:
-        sha_short = entry.sha256[:12] if entry.sha256 else "-"
-        table.add_row(entry.modified_utc, f"{entry.size_bytes:,} B", entry.archive, sha_short)
-
+    table = Table(title=f"Local OpenVPN Backups ({backup_dir})")
+    table.add_column("Archive", style="cyan bold")
+    table.add_column("Size", justify="right")
+    for a in archives:
+        table.add_row(a.name, f"{a.stat().st_size:,} B")
     console.print(table)
-    console.print(f"[dim]Total: {len(items)} backup(s)[/dim]")
 
 
 @app.command("restore")
 def restore_backup(
     archive: Path = typer.Argument(..., help="Path to openvpn-backup-*.tar.gz archive"),
-    target: Path = typer.Option(DEFAULT_VOLUME_DIR, "-t", "--target", help="Target OpenVPN volume directory"),
+    target_dir: Path = typer.Option(DEFAULT_VOLUME_DIR, "-t", "--target-dir", help="Target OpenVPN volume directory"),
     compose_file: Optional[str] = typer.Option(None, "-c", "--compose-file", help="Path to docker-compose.yaml"),
-    no_restart: bool = typer.Option(False, "--no-restart", help="Do not start OpenVPN container after restore"),
-    force: bool = typer.Option(False, "-f", "--force", help="Proceed without confirmation prompt"),
+    no_restart: bool = typer.Option(False, "--no-restart", help="Do not stop/start OpenVPN containers during restore"),
+    force: bool = typer.Option(False, "-f", "--force", help="Skip confirmation prompt"),
 ) -> None:
-    """Restore an OpenVPN volume from a tar.gz backup archive (with SHA256 verification)."""
-    check_root()
+    """Restore an OpenVPN volume locally from a tar.gz backup archive (with SHA256 verification)."""
+    if os.geteuid() != 0:
+        err_console.print("[bold red]Error:[/bold red] restore must be executed as root (or via sudo).")
+        raise typer.Exit(code=1)
 
     if not archive.is_file():
         err_console.print(f"[bold red]Error:[/bold red] Backup archive not found: {archive}")
         raise typer.Exit(code=1)
 
-    meta_file = archive.with_suffix("").with_suffix(".json")
-    if meta_file.is_file():
-        expected_sha = json.loads(meta_file.read_text(encoding="utf-8")).get("sha256")
-        actual_sha = sha256_file(archive)
-        if expected_sha and actual_sha != expected_sha:
-            err_console.print(
-                f"[bold red]Error:[/bold red] SHA256 mismatch for {archive}!\n"
-                f"  expected: {expected_sha}\n  actual  : {actual_sha}"
-            )
-            raise typer.Exit(code=1)
-        console.print("[bold green]✔[/bold green] Archive SHA256 verified.")
+    meta_path = archive.with_suffix(".json")
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        expected_sha = meta.get("sha256")
+        if expected_sha:
+            actual_sha = compute_sha256(archive)
+            if actual_sha != expected_sha:
+                err_console.print(f"[bold red]Checksum mismatch![/bold red] Expected {expected_sha}, got {actual_sha}")
+                raise typer.Exit(code=1)
+            console.print("[bold green]✔[/bold green] SHA256 integrity verified.")
 
     if not force:
-        if not typer.confirm(f"WARNING: This will overwrite {target} from {archive}. Continue?"):
-            console.print("[yellow]Restoration aborted.[/yellow]")
+        if not typer.confirm(f"Restore '{archive.name}' into '{target_dir}' (moves current dir aside)?"):
+            console.print("[yellow]Aborted.[/yellow]")
             raise typer.Exit(code=0)
 
     compose_cmd = detect_compose_cmd()
     cf = resolve_compose_file(compose_file)
-
-    if compose_cmd and cf:
-        console.print("[bold blue]Stopping OpenVPN container...[/bold blue]")
+    if not no_restart and compose_cmd and cf:
+        console.print("[bold blue]Stopping OpenVPN containers...[/bold blue]")
         subprocess.run(compose_cmd + ["-f", str(cf), "down"], check=False)
 
-    if target.is_dir() and any(target.iterdir()):
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        safety = target.parent / f"{target.name}.pre-restore-{ts}"
-        console.print(f"[yellow]Moving existing volume to safety backup:[/yellow] {safety}")
-        shutil.move(str(target), str(safety))
+    if target_dir.exists():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        safety = target_dir.parent / f"{target_dir.name}.pre-restore-{stamp}"
+        shutil.move(str(target_dir), str(safety))
+        console.print(f"[yellow]Moved existing volume to safety backup:[/yellow] {safety}")
 
-    target.mkdir(parents=True, exist_ok=True)
-    console.print(f"[bold blue]Extracting[/bold blue] {archive} -> [cyan]{target}[/cyan]...")
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive, "r:gz") as tar:
-        tar.extractall(path=target)
+        tar.extractall(path=target_dir.parent)
+    console.print(f"[bold green]✔[/bold green] Extracted archive into [cyan]{target_dir}[/cyan].")
 
-    if compose_cmd and cf and not no_restart:
-        console.print("[bold blue]Starting OpenVPN container...[/bold blue]")
-        res = subprocess.run(compose_cmd + ["-f", str(cf), "up", "-d", "openvpn"])
-        if res.returncode != 0:
-            err_console.print("[bold red]Warning:[/bold red] Restore completed, but failed to start OpenVPN container.")
-            raise typer.Exit(code=res.returncode)
-
-    console.print(f"[bold green]✔[/bold green] OpenVPN volume restored cleanly to [cyan]{target}[/cyan].")
+    if not no_restart and compose_cmd and cf:
+        console.print("[bold blue]Starting OpenVPN containers...[/bold blue]")
+        subprocess.run(compose_cmd + ["-f", str(cf), "up", "-d"], check=False)
 
 
 if __name__ == "__main__":

@@ -1,321 +1,188 @@
-# LPS / UFRJ — OpenVPN Server
+# LPS / UFRJ — OpenVPN Server & FastAPI Management Sidecar
 
-Dockerized OpenVPN server (`kylemanna/openvpn`) for secure remote access to the LPS / UFRJ laboratory network (`146.164.147.0/24` and `10.1.1.0/24`), targeting **Debian 11 (Bullseye)**.
+Dockerized OpenVPN gateway (`kylemanna/openvpn`) paired with a **FastAPI + Pydantic v2 REST API sidecar** (`openvpn-api`) and **Typer + Rich REST CLI tools**, targeting **Debian GNU/Linux 13 (Trixie)**.
 
 ## Architecture Overview
 
-| Parameter | Value |
+| Component | Details |
 | :--- | :--- |
-| **Target OS** | Debian GNU/Linux 11 (Bullseye) |
-| **Server IP** | `146.164.147.6` |
-| **Public Port** | `3000/udp` → container `1194/udp` |
-| **Docker Image** | `kylemanna/openvpn` |
+| **Target OS** | Debian GNU/Linux 13 (Trixie) |
+| **Server IP** | `146.164.147.6` (`vpn-server.lps.ufrj.br`) |
+| **OpenVPN Endpoint** | `3000/udp` → container `1194/udp` (`kylemanna/openvpn`) |
+| **REST API Sidecar** | `openvpn-api` (`FROM kylemanna/openvpn` + FastAPI + Pydantic v2 + Uvicorn, default `127.0.0.1:8080`) |
+| **OpenAPI Docs** | Swagger UI at `/docs`, ReDoc at `/redoc`, OpenAPI schema at `/openapi.json` |
 | **Persistent Volume (NFS)** | `/mnt/market_place/volumes/openvpn` → `/etc/openvpn` |
-| **Backup Directory (NFS)** | `/mnt/market_place/backups/openvpn` |
-| **CLI Tools** | `/usr/local/sbin/vpn-user`, `/usr/local/sbin/vpn-backup` (Typer + Rich + Pydantic) |
+| **Backup Directory (NFS)** | `/mnt/market_place/backups/openvpn` → `/backups` |
+| **CLI Tools (Mode 1 — Local)** | `/usr/local/sbin/vpn-user`, `/usr/local/sbin/vpn-backup` (CLI → REST → OpenVPN) |
+| **Portable SDK (Mode 2 — External)** | `client/` (`openvpn_client` + `ovpn-cli`, installable in `datacenter` or external apps) |
+
+### Two Operating Modes (Both Through REST)
+1. **Mode 1 — Local CLI on `vpn-server`**: `/usr/local/sbin/vpn-user` automatically reads `/etc/lps-openvpn/.env` (`http://127.0.0.1:8080` + `OPENVPN_API_KEY`) and talks to `openvpn-api` via REST.
+2. **Mode 2 — External REST Access**: `datacenter` (`OpenVPNClient`), web portals, Python scripts, or `curl` call `https://vpn-api.lps.ufrj.br` (via Nginx Proxy Manager) or `http://146.164.147.6:8080` on the internal LAN with `X-API-Key`.
+
+---
 
 ## Repository Structure
 
 ```text
 openvpn/
-├── config.env                    # Centralized environment variables (network, NFS, OpenVPN)
-├── Makefile                      # Installation, Docker lifecycle, and CLI tool deployment
+├── config.env                    # Centralized network, NFS, OpenVPN, REST API & LDAP settings
+├── Makefile                      # Debian 13 setup, Docker Compose v2 stack, API & test targets
 ├── scripts/
-│   ├── 01_setup_network.sh       # Static network, hostname, sudoers, and resolvconf setup (Debian 11)
-│   ├── 02_install_base.sh        # Base packages, NFS /mnt/market_place mount, Docker CE
-│   └── 03_install_openvpn.sh     # First-time OpenVPN config & PKI initialization
-└── files/
-    ├── docker-compose.yaml       # OpenVPN service definition (env-configurable)
-    └── tools/
-        ├── vpn-user              # Client lifecycle, batch creation, and JSON dumps
-        └── vpn-backup            # Volume backup and restore with SHA256 verification
+│   ├── 01_setup_network.sh       # Static IP (iproute2), hostname & persistent DNS (chattr +i)
+│   ├── 02_install_base.sh        # UTF-8 locales, SSH AcceptEnv fix, NTP, resilient NFS, UFW & MOTD
+│   ├── 03_install_docker.sh      # Docker CE + Docker Compose v2 plugin + log rotation
+│   ├── 04_install_openvpn.sh     # First-time PKI init ONLY (guards against overwriting existing PKI)
+│   └── 05_setup_tools.sh         # Installs Debian python3-* packages + deploys REST tools & .env
+├── files/
+│   ├── 00-main-message           # MOTD login banner
+│   ├── docker-compose.yaml       # Compose v2 stack: `openvpn` + `openvpn-api`
+│   └── tools/
+│       ├── vpn-user              # Local/Remote REST CLI (Typer + Rich + Pydantic)
+│       └── vpn-backup            # Backup via REST (or --local) + local disaster-recovery restore
+├── api/                          # FastAPI + Pydantic v2 REST sidecar (`FROM kylemanna/openvpn`)
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   ├── app/                      # config.py, schemas.py, security.py, service.py, main.py
+│   └── tests/test_api.py
+├── client/                       # Portable Python SDK (`openvpn_client`) + `ovpn-cli`
+│   ├── pyproject.toml
+│   ├── openvpn_client/           # models.py, client.py, cli.py
+│   └── tests/test_client.py
+└── tests/
+    └── test_in_docker.sh         # Debian 13 (Trixie) Docker validation runner
 ```
 
 ---
 
-## Configuration (`config.env`)
-
-All scripts, Docker Compose settings, and `Makefile` targets read defaults from [config.env](config.env). You can either edit `config.env` directly or override any variable on the command line:
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `NODE_HOSTNAME` | `vpn-server` | Server hostname |
-| `NODE_IP` | `146.164.147.6` | Static IPv4 address |
-| `NETMASK` | `255.255.255.0` | Subnet mask |
-| `GATEWAY` | `146.164.147.1` | Default gateway |
-| `DNS_SERVERS` | `146.164.147.2 8.8.8.8 8.8.8.4` | Space-separated DNS servers |
-| `DOMAIN` | `lps.ufrj.br` | DNS search domain |
-| `NET_INTERFACE` | *(auto-detect)* | Explicit network interface name |
-| `ADMIN_USER` | `cluster` | Local admin user (sudo + docker group) |
-| `NFS_MARKETPLACE` | `10.1.1.202:/volume1/market_place` | NFS share for persistent volumes/backups |
-| `NFS_MOUNT_POINT` | `/mnt/market_place` | Local NFS mount point |
-| `OPENVPN_PUBLIC_HOST` | `${NODE_IP}` | Public IP or FQDN embedded in client `.ovpn` profiles |
-| `OPENVPN_PROTO` | `udp` | Transport protocol (`udp` or `tcp`) |
-| `OPENVPN_PORT` | `3000` | Host UDP port mapped to container `1194/udp` |
-| `OPENVPN_VOLUME_DIR` | `/mnt/market_place/volumes/openvpn` | Persistent OpenVPN PKI/config directory |
-| `OPENVPN_BACKUP_DIR` | `/mnt/market_place/backups/openvpn` | Default backup destination for `vpn-backup` |
-| `LDAP_URI` | `ldap://auth-server.lps.ufrj.br` | Auth-server OpenLDAP URI for `sync-ldap` |
-| `LDAP_BASE_DN` | `ou=People,dc=lps,dc=ufrj,dc=br` | LDAP People search base |
-| `LDAP_GROUP_BASE_DN` | `ou=group,dc=lps,dc=ufrj,dc=br` | LDAP POSIX groups search base |
-| `LDAP_USER_FILTER` | `(objectClass=posixAccount)` | LDAP filter used to discover users |
-| `AUTO_REBOOT` | `true` | Auto-reboot at the end of scripts 01 & 02 (`false` during `make install`) |
-
-Example override:
+## Installation (Debian 13 Trixie)
 
 ```bash
-sudo NODE_IP=146.164.147.6 OPENVPN_PORT=3000 make install
-```
+# 1. Generate a strong API key and add OPENVPN_API_KEY (and optional OPENVPN_CA_PASS) to config.env
+make api-keygen
+vim config.env
 
----
-
-## Installation & Service Management
-
-View all available Make targets:
-
-```bash
-make help
-```
-
-### 1. Provisioning the Server (Debian 11)
-
-```bash
-# Full setup: runs scripts/01_setup_network.sh + scripts/02_install_base.sh (without intermediate reboot) + setup-tools
+# 2. Provision the Debian 13 server (network + base + docker + CLI tools)
 sudo make install
 sudo reboot
-```
 
-Or run step-by-step (note: standalone `network` and `base` reboot automatically unless `AUTO_REBOOT=false` is set):
-
-```bash
-# Step 1: Configure static networking (reboots automatically)
-sudo make network
-
-# Step 2 (after reboot): Mount NFS and install Docker (reboots automatically)
-sudo make base
-
-# Step 3 (after reboot): Deploy CLI tools (installs typer, rich, pydantic if missing)
-sudo make setup-tools
-```
-
-### 2. First-Time PKI Initialization (New Deployment Only)
-
-> **Warning:** Only run `make init-openvpn` if `/mnt/market_place/volumes/openvpn` does **not** already contain your existing PKI and certificates.
-
-```bash
+# 3. (ONLY for brand-new deployments without existing PKI)
 sudo make init-openvpn
-```
 
-### 3. Docker Lifecycle (`up`, `down`, `logs`, `status`)
-
-```bash
-# Start OpenVPN in detached mode
+# 4. Build and start both `openvpn` and `openvpn-api`
 make up
-
-# Stop and remove the container
-make down
-
-# Restart the container
-make restart
-
-# Check container status
 make status
-
-# Follow live logs
-make logs
-```
-
-### 4. DNS Persistence & Tool Updates
-
-```bash
-# Write persistent static /etc/resolv.conf (locked with chattr +i)
-sudo make resolv
-
-# Pull latest changes and update /usr/local/sbin/{vpn-user,vpn-backup}
-git pull && sudo make setup-tools
 ```
 
 ---
 
-## Managing VPN Clients (`vpn-user`)
+## REST API Usage (`openvpn-api`)
 
-Once `sudo make setup-tools` has been executed, `vpn-user` can be run from **any directory** (it automatically uses `/etc/lps-openvpn/docker-compose.yaml`, or `./files/docker-compose.yaml` when inside the repository).
+Interactive Swagger UI is available at `http://127.0.0.1:8080/docs` (use the **Authorize** button with `X-API-Key`).
 
+### Password Policy (Random-Password Only)
+`POST /clients`, `POST /clients/{username}/recreate`, and `POST /clients/batch` enforce lowercase **`first.lastname`** usernames and **always generate a cryptographically secure random password** (no manual passwords, no `nopass`), returning both `password` and `ovpn_content` in the same response.
+
+### Core Endpoints
+
+| Method | Route | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Public readiness check (PKI, CRL, client counts) |
+| `GET` | `/clients` | List certificates (`?status=VALID\|REVOKED\|EXPIRED&search=...`) |
+| `GET` | `/clients/{username}` | Effective status and certificate history for one client |
+| `POST` | `/clients` | Create `first.lastname` client with random password; returns `password` + `ovpn_content` |
+| `GET` | `/clients/{username}/ovpn` | Download `<username>.ovpn` directly (`application/x-openvpn-profile`) |
+| `POST` | `/clients/{username}/recreate` | Revoke old `VALID` cert and generate a fresh `.ovpn` + new random password |
+| `POST` | `/clients/batch` | Provision up to 200 users under one exclusive PKI lock |
+| `DELETE` | `/clients/{username}` | Revoke certificate and update `crl.pem` (`?remove=true`) |
+| `POST` / `GET` | `/backups` | Trigger or list `.tar.gz` PKI backups with SHA256 |
+
+### Example: Create VPN by `first.lastname` via `curl`
 ```bash
-vpn-user --help
+RESP=$(curl -fsS -X POST "http://127.0.0.1:8080/clients" \
+  -H "X-API-Key: ${OPENVPN_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"username": "maria.silva"}')
+
+echo "$RESP" | jq -r '.ovpn_content' > maria.silva.ovpn
+chmod 600 maria.silva.ovpn
+echo "Random VPN Password: $(echo "$RESP" | jq -r '.password')"
 ```
 
-### List Clients
+---
+
+## Mode 1: Local CLI (`vpn-user` & `vpn-backup`)
+
+After `sudo make setup-tools`, `vpn-user` automatically connects to `http://127.0.0.1:8080` using `/etc/lps-openvpn/.env`:
 
 ```bash
-# Display formatted Rich table
+# Check API & PKI health
+vpn-user health
+
+# List clients (Rich table, JSON, or CSV)
 vpn-user list
+vpn-user list --status VALID --csv -o valid_clients.csv
+vpn-user show maria.silva
 
-# Filter by certificate status (VALID, REVOKED, EXPIRED)
-vpn-user list --status VALID
-vpn-user list --status REVOKED
+# Create a client (first.lastname) -> saves ./ovpn-out/maria.silva.ovpn (chmod 600) + prints random password
+vpn-user create maria.silva -d ./ovpn-out
 
-# Output as JSON (stdout or file)
-vpn-user list --json
-vpn-user list --status VALID -o valid_clients.json
-```
+# Recreate VPN when a user forgets their password (revokes old cert + new random password + new .ovpn)
+vpn-user recreate maria.silva -d ./ovpn-out
 
-### Dump Full Inventory to JSON
+# Download existing .ovpn
+vpn-user get maria.silva -o /tmp/maria.silva.ovpn
 
-```bash
-# Print structured JSON with status summary and all clients
-vpn-user dump-json
-
-# Save dump to a file
-vpn-user dump-json -o /tmp/openvpn-clients.json
-```
-
-### Create a Client (With Client Password)
-
-Omitting `--nopass` encrypts the client private key inside the `.ovpn` file with a passphrase (minimum 4 characters, required by EasyRSA):
-
-```bash
-# 1. Interactive EasyRSA prompts (asks for client password and CA passphrase)
-vpn-user create joao.pinto
-
-# 2. Secure CLI prompt (prompts & confirms hidden client password before running)
-vpn-user create joao.pinto --prompt-password
-
-# 3. Non-interactive (pass client password and CA passphrase)
-vpn-user create joao.pinto --password 'StrongClientPass123' --ca-password 'YourCAPassphrase'
-
-# Save output .ovpn into a specific folder and emit JSON result
-vpn-user create joao.pinto --password 'StrongClientPass123' -d ./ovpn-out --json
-```
-
-> **Tip:** Export `OPENVPN_CA_PASS` in your shell (`export OPENVPN_CA_PASS='...'`) to avoid repeating `--ca-password` across commands.
-
-### Create a Client (Without Password)
-
-```bash
-vpn-user create joao.pinto --nopass
-```
-
-### Batch / Sequential Client Creation (`create-batch`)
-
-Create multiple clients sequentially using a numeric range, a CSV file, or an explicit list of names:
-
-```bash
-# 1. Sequential range: creates aluno01 .. aluno10 with a shared password
-export OPENVPN_CA_PASS='YourCAPassphrase'
-vpn-user create-batch \
-  --prefix aluno --start 1 --end 10 --pad 2 \
-  --password 'TempPass2026' \
-  -d ./ovpn-alunos \
-  --manifest ./ovpn-alunos/manifest.json
-
-# 2. From a CSV/text file (format: "username" or "username,password" per line)
-cat <<'EOF' > users.csv
-# username,password
-maria.silva,PassMaria2026
-carlos.souza,PassCarlos2026
-ana.costa,PassAna2026
-EOF
-vpn-user create-batch -f users.csv -d ./ovpn-batch --manifest ./ovpn-batch/manifest.json
-
-# 3. Explicit list of usernames (passwordless)
-vpn-user create-batch user1 user2 user3 --nopass -d ./ovpn-batch
-```
-
-### Sync Users from `auth-server` LDAP (`ldap-users` & `sync-ldap`)
-
-Query all POSIX accounts from the central OpenLDAP server (`ldap://auth-server.lps.ufrj.br`, `ou=People,dc=lps,dc=ufrj,dc=br`), cross-check them against existing OpenVPN certificates, and automatically generate password-protected `.ovpn` profiles with cryptographically secure random passwords:
-
-```bash
-# 1. Inspect LDAP users and their current OpenVPN status
-vpn-user ldap-users
-vpn-user ldap-users --only-missing
-make ldap-users
-
-# 2. Preview who would be created (dry-run — no certificates generated)
+# Batch creation & LDAP sync
+vpn-user create-batch maria.silva carlos.souza -d ./ovpn-batch
 vpn-user sync-ldap --dry-run
-sudo make sync-ldap ARGS="--dry-run"
+vpn-user sync-ldap --group lps -d ./ovpn-sync
 
-# 3. Create VPNs with random 16-char passwords for all LDAP users without a VALID cert
-export OPENVPN_CA_PASS='YourCAPassphrase'
-sudo vpn-user sync-ldap -d /root/ovpn-sync-2026 --password-length 16
+# Revoke certificate
+vpn-user revoke maria.silva --remove
 
-# 4. Filter by POSIX group or exclude specific accounts
-sudo vpn-user sync-ldap --group lps --exclude admin,testuser -d /root/ovpn-sync-lps
-
-# 5. Recreate certificates even for previously REVOKED users (skipped by default)
-sudo vpn-user sync-ldap --recreate-revoked -d /root/ovpn-sync-2026
-```
-
-At the end of `sync-ldap`, the tool prints a Rich summary table with every username, full name, status, generated password, and `.ovpn` path, and writes restricted (`chmod 0600`) files inside `--output-dir`:
-- `<output-dir>/<username>.ovpn`
-- `<output-dir>/credentials.csv`
-- `<output-dir>/credentials.json`
-
-> **Security Note:** EasyRSA does not store client passwords in plaintext. Keep `--output-dir` on local root-only storage (outside shared `/mnt/market_place`), distribute credentials securely, and delete `credentials.csv`/`credentials.json` afterwards.
-
-### Export `.ovpn` for an Existing Client
-
-```bash
-vpn-user get joao.pinto
-vpn-user get joao.pinto -o /tmp/joao.pinto.ovpn
-```
-
-### Revoke a Client Certificate
-
-```bash
-# Revoke certificate (keeps historical crt/key/req files)
-vpn-user revoke joao.pinto
-
-# Revoke AND delete crt/key/req files without interactive confirmation
-vpn-user revoke joao.pinto --remove --force
-```
-
----
-
-## Backup & Restore (`vpn-backup`)
-
-`vpn-backup` archives the entire `/mnt/market_place/volumes/openvpn` directory (configuration, EasyRSA PKI, CA keys, CRL, and client certificates) into timestamped `.tar.gz` archives with SHA256 checksums and JSON metadata.
-
-```bash
-vpn-backup --help
-```
-
-### Create a Backup
-
-```bash
-# Save backup to default NFS path (/mnt/market_place/backups/openvpn)
-sudo vpn-backup dump
-
-# Custom destination directory and JSON output
-sudo vpn-backup dump -o /tmp/vpn-backups --json
-```
-
-### List Available Backups
-
-```bash
+# Backup via REST (and local disaster-recovery restore)
+vpn-backup dump
 vpn-backup list
-vpn-backup list --json
-```
-
-### Restore from Backup
-
-The restore workflow automatically verifies the SHA256 checksum (if the companion `.json` metadata file is present), stops the OpenVPN container, moves the current volume to a timestamped `.pre-restore-*` safety backup, extracts the archive, and restarts the OpenVPN container:
-
-```bash
-sudo vpn-backup restore /mnt/market_place/backups/openvpn/openvpn-backup-20261201_180000.tar.gz
-
-# Non-interactive restore without auto-starting the container
-sudo vpn-backup restore /mnt/market_place/backups/openvpn/openvpn-backup-20261201_180000.tar.gz --force --no-restart
+sudo vpn-backup restore /mnt/market_place/backups/openvpn/openvpn-backup-20261204_150000.tar.gz
 ```
 
 ---
 
-## Debugging
+## Mode 2: Portable Python SDK (`openvpn_client`) for `datacenter`
+
+Install into `datacenter` (or any Python environment):
 
 ```bash
-# Follow container logs
-make logs
+pip install -e ../openvpn/client
+# or directly from GitHub:
+pip install "openvpn-client @ git+https://github.com/lps-ufrj-br/openvpn.git#subdirectory=client"
+```
 
-# Run container in verbose debug mode
-docker-compose -f files/docker-compose.yaml run --rm -e DEBUG=1 -p 3000:1194/udp openvpn
+```python
+from pathlib import Path
+from openvpn_client import OpenVPNClient
+
+with OpenVPNClient(
+    base_url="https://vpn-api.lps.ufrj.br",
+    api_key="your-api-key",
+) as vpn:
+    created = vpn.create_client("maria.silva", save_to=Path("./maria.silva.ovpn"))
+    print("Password:", created.password)
+
+    # Rotate when user forgets password
+    rotated = vpn.recreate_client("maria.silva", save_to=Path("./maria.silva.ovpn"))
+    print("New password:", rotated.password, "| Old revoked:", rotated.previous_revoked)
+```
+
+---
+
+## Running Tests
+
+```bash
+# FastAPI + Pydantic + SDK + CLI unit tests
+make test-api
+
+# Debian 13 script validation in Docker
+make test-all
 ```
