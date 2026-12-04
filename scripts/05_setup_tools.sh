@@ -85,15 +85,7 @@ LDAP_USER_FILTER=${LDAP_USER_FILTER:-(objectClass=posixAccount)}
 EOF
 chmod 0600 "${ENV_DST_DIR}/.env"
 
-# 3. Remove obsolete legacy .sh tools if previously deployed
-for legacy in create_user.sh list_users.sh revoke_user.sh; do
-    if [ -f "${TOOLS_DST_DIR}/${legacy}" ]; then
-        rm -f "${TOOLS_DST_DIR}/${legacy}"
-        echo "   - Removed legacy tool: ${TOOLS_DST_DIR}/${legacy}"
-    fi
-done
-
-# 4. Install shared openvpn_client library to /usr/local/lib/lps-openvpn
+# 3. Install shared openvpn_client library to /usr/local/lib/lps-openvpn
 LIB_DST_DIR="/usr/local/lib/lps-openvpn"
 if [ -d "${REPO_DIR}/client/openvpn_client" ]; then
     mkdir -p "${LIB_DST_DIR}"
@@ -104,7 +96,7 @@ if [ -d "${REPO_DIR}/client/openvpn_client" ]; then
     echo "   + Installed library: ${LIB_DST_DIR}/openvpn_client"
 fi
 
-# 5. Deploy executable CLI tools
+# 4. Deploy executable CLI tools
 INSTALLED_COUNT=0
 for tool in "${TOOLS_SRC_DIR}"/*; do
     [ -f "${tool}" ] || continue

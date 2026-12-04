@@ -159,11 +159,85 @@ class OpenVPNService:
                 result[rec.name] = rec.status
         return result
 
+    @staticmethod
+    def _format_asn1_time(raw: str) -> str:
+        val = raw.strip()
+        if not val:
+            return ""
+        for fmt in ("%y%m%d%H%M%SZ", "%Y%m%d%H%M%SZ"):
+            try:
+                dt = datetime.strptime(val, fmt).replace(tzinfo=timezone.utc)
+                return dt.strftime("%b %e %H:%M:%S %Y GMT")
+            except ValueError:
+                continue
+        return val
+
+    def _read_server_cn(self) -> Optional[str]:
+        env_file = self.ovpn_dir / "ovpn_env.sh"
+        if not env_file.is_file():
+            return None
+        try:
+            content = env_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return None
+        match = re.search(r'\bOVPN_CN=["\']?([^"\'\s]+)', content)
+        return match.group(1).strip() if match else None
+
+    def _parse_index_txt(self) -> List[ClientRecord]:
+        """Native Python parser for OpenSSL/EasyRSA pki/index.txt (immune to BusyBox vs GNU date differences)."""
+        index_path = self.pki_dir / "index.txt"
+        if not index_path.is_file():
+            return []
+        skip_cns = {"server"}
+        server_cn = self._read_server_cn()
+        if server_cn:
+            skip_cns.add(server_cn)
+        status_map = {"V": ClientStatus.VALID, "R": ClientStatus.REVOKED, "E": ClientStatus.EXPIRED}
+        records: List[ClientRecord] = []
+        for raw_line in index_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not raw_line.strip():
+                continue
+            cols = raw_line.split("\t")
+            if len(cols) < 6:
+                continue
+            code = cols[0].strip().upper()
+            st = status_map.get(code)
+            if st is None:
+                continue
+            subject = cols[5].strip()
+            m = re.search(r"/CN=([^/\n]+)", subject)
+            if not m:
+                continue
+            name = m.group(1).strip()
+            if name in skip_cns:
+                continue
+            end_str = self._format_asn1_time(cols[1])
+            begin_str = ""
+            crt_path = self.pki_dir / "issued" / f"{name}.crt"
+            if crt_path.is_file():
+                try:
+                    out = subprocess.run(
+                        ["openssl", "x509", "-in", str(crt_path), "-noout", "-startdate"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if out.returncode == 0 and "=" in out.stdout:
+                        begin_str = out.stdout.split("=", 1)[1].strip()
+                except Exception:
+                    pass
+            records.append(ClientRecord(name=name, begin=begin_str, end=end_str, status=st))
+        return records
+
     def _fetch_all_records(self) -> List[ClientRecord]:
         res = self._run_tool(["ovpn_listclients"])
-        if res.returncode != 0:
-            raise PKIExecutionError(f"ovpn_listclients failed: {res.stderr.strip() or res.stdout.strip()}")
-        return self._parse_clients_csv(res.stdout)
+        stderr_lower = res.stderr.lower()
+        gnu_date_err = "invalid option" in stderr_lower or "unrecognized option" in stderr_lower
+        if res.returncode == 0 and not gnu_date_err:
+            return self._parse_clients_csv(res.stdout)
+        # Fallback to native Python parser when ovpn_listclients uses BusyBox-only `date -D` on Debian glibc
+        if (self.pki_dir / "index.txt").is_file():
+            return self._parse_index_txt()
+        raise PKIExecutionError(f"ovpn_listclients failed: {res.stderr.strip() or res.stdout.strip()}")
 
     def _validate_username(self, username: str) -> str:
         clean = username.strip()

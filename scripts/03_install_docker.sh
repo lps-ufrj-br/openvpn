@@ -44,9 +44,6 @@ else
     REPO_SUITE="${DEBIAN_CODENAME}"
 fi
 
-# Remove legacy .list file if upgrading from older setup
-rm -f /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.gpg
-
 cat <<EOF > /etc/apt/sources.list.d/docker.sources
 Types: deb
 URIs: https://download.docker.com/linux/debian

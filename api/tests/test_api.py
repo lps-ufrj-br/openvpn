@@ -225,3 +225,35 @@ def test_batch_create_and_revoke_and_backup(api_client):
     bkps = client.get("/backups", headers=headers)
     assert bkps.status_code == 200
     assert bkps.json()["total"] == 1
+
+
+def test_native_index_txt_parser_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ovpn_dir = tmp_path / "openvpn"
+    pki_dir = ovpn_dir / "pki"
+    pki_dir.mkdir(parents=True)
+    (ovpn_dir / "ovpn_env.sh").write_text('declare -x OVPN_CN="vpn.lps.ufrj.br"\n', encoding="utf-8")
+    (pki_dir / "index.txt").write_text(
+        "V\t360101000000Z\t\t00\tunknown\t/CN=vpn.lps.ufrj.br\n"
+        "V\t360101000000Z\t\t01\tunknown\t/CN=maria.silva\n"
+        "R\t350101000000Z\t260201120000Z\t02\tunknown\t/CN=ex.aluno\n",
+        encoding="utf-8",
+    )
+    svc = OpenVPNService(Settings(api_key="k", openvpn_dir=ovpn_dir, backup_dir=tmp_path))
+
+    # Simulate GNU date rejecting BusyBox `date -D` while ovpn_listclients still exits 0
+    monkeypatch.setattr(
+        svc,
+        "_run_tool",
+        lambda args, extra_env=None: subprocess.CompletedProcess(
+            args,
+            0,
+            stdout="name,begin,end,status\nmaria.silva,, ,VALID\n",
+            stderr="date: invalid option -- 'D'\n",
+        ),
+    )
+
+    recs = svc._fetch_all_records()
+    assert len(recs) == 2
+    assert recs[0].name == "maria.silva" and recs[0].status.value == "VALID"
+    assert recs[0].end == "Jan  1 00:00:00 2036 GMT"
+    assert recs[1].name == "ex.aluno" and recs[1].status.value == "REVOKED"
