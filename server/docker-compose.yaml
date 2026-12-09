@@ -12,7 +12,7 @@ services:
 
   openvpn-api:
     build:
-      context: ../api
+      context: .
       dockerfile: Dockerfile
     image: ${OPENVPN_API_IMAGE:-lps-openvpn-api:latest}
     container_name: ${OPENVPN_API_CONTAINER_NAME:-openvpn-api}

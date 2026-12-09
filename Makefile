@@ -7,9 +7,9 @@ SHELL := /bin/bash
 CONFIG_ENV := config.env
 SCRIPTS_DIR := scripts
 TESTS_DIR := tests
-COMPOSE_FILE ?= files/docker-compose.yaml
+COMPOSE_FILE ?= server/docker-compose.yaml
 COMPOSE_CMD := $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
-TOOLS_SRC_DIR := files/tools
+TOOLS_SRC_DIR := api/bin
 
 # ANSI Color Codes
 C_RESET  := \033[0m
@@ -24,7 +24,7 @@ C_CYAN   := \033[36m
 LOAD_ENV = set -a; [ -f $(CONFIG_ENV) ] && source $(CONFIG_ENV); set +a
 
 .PHONY: help check-root configure-env install network base docker init-openvpn setup-tools resolv motd reboot \
-        up down restart status logs api-keygen api-build api-up api-down api-logs \
+        up down restart status logs api-keygen server-build server-up server-down server-logs api-build api-up api-down api-logs \
         health list dump-json backup test-api test-all test-step test-shell
 
 help: ## Display this help menu
@@ -48,10 +48,10 @@ help: ## Display this help menu
 	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "status" "Show running OpenVPN & REST API containers"
 	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "logs" "Follow logs for openvpn & openvpn-api"
 	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "api-keygen" "Generate a cryptographically random OPENVPN_API_KEY"
-	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "api-build" "Build openvpn-api Docker image (FROM kylemanna/openvpn)"
-	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "api-up" "Start only the openvpn-api container"
-	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "api-down" "Stop only the openvpn-api container"
-	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "api-logs" "Follow logs of openvpn-api"
+	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "server-build" "Build server/ openvpn-api Docker image (alias: api-build)"
+	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "server-up" "Build/start only the openvpn-api container (alias: api-up)"
+	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "server-down" "Stop only the openvpn-api container (alias: api-down)"
+	@printf "  $(C_BLUE)%-20s$(C_RESET) %s\n" "server-logs" "Follow logs of openvpn-api (alias: api-logs)"
 	@echo ""
 	@echo "🛠️  Management Shortcuts (CLI -> REST -> OpenVPN):"
 	@printf "  $(C_YELLOW)%-20s$(C_RESET) %s\n" "health" "Check REST API & PKI health via vpn-user"
@@ -62,7 +62,7 @@ help: ## Display this help menu
 	@printf "  $(C_YELLOW)%-20s$(C_RESET) %s\n" "motd" "Update MOTD banner (/etc/update-motd.d/00-main-message)"
 	@echo ""
 	@echo "🧪 Validation & Tests:"
-	@printf "  $(C_PURPLE)%-20s$(C_RESET) %s\n" "test-api" "Run pytest suite for FastAPI server & openvpn_client SDK/CLI"
+	@printf "  $(C_PURPLE)%-20s$(C_RESET) %s\n" "test-api" "Run pytest suite for server/ FastAPI & api/ SDK/CLI"
 	@printf "  $(C_PURPLE)%-20s$(C_RESET) %s\n" "test-all" "Validate Debian 13 install scripts in Docker"
 	@printf "  $(C_PURPLE)%-20s$(C_RESET) %s\n" "test-step" "Validate single Debian 13 step (e.g. make test-step STEP=02)"
 	@printf "  $(C_PURPLE)%-20s$(C_RESET) %s\n" "test-shell" "Open interactive Debian 13 test shell in Docker"
@@ -167,16 +167,16 @@ api-keygen: ## Generate a secure 64-char hex OPENVPN_API_KEY
 	echo "  OPENVPN_API_KEY=\"$${KEY}\""; \
 	echo "Add it to $(CONFIG_ENV) and run: sudo make setup-tools && make api-up"
 
-api-build: ## Build openvpn-api Docker image
+server-build api-build: ## Build server/ openvpn-api Docker image
 	@$(LOAD_ENV); $(COMPOSE_CMD) -f "$${COMPOSE_FILE:-$(COMPOSE_FILE)}" build openvpn-api
 
-api-up: ## Start openvpn-api container
+server-up api-up: ## Start openvpn-api container
 	@$(LOAD_ENV); $(COMPOSE_CMD) -f "$${COMPOSE_FILE:-$(COMPOSE_FILE)}" up -d --build openvpn-api
 
-api-down: ## Stop openvpn-api container
+server-down api-down: ## Stop openvpn-api container
 	@$(LOAD_ENV); $(COMPOSE_CMD) -f "$${COMPOSE_FILE:-$(COMPOSE_FILE)}" stop openvpn-api
 
-api-logs: ## Follow openvpn-api logs
+server-logs api-logs: ## Follow openvpn-api logs
 	@$(LOAD_ENV); $(COMPOSE_CMD) -f "$${COMPOSE_FILE:-$(COMPOSE_FILE)}" logs -f openvpn-api
 
 resolv: check-root ## Write persistent static /etc/resolv.conf from config.env
@@ -218,8 +218,8 @@ dump-json: ## Export OpenVPN clients as JSON via REST API
 backup: ## Trigger PKI backup archive via REST API
 	@$(LOAD_ENV); python3 $(TOOLS_SRC_DIR)/vpn-backup dump
 
-test-api: ## Run pytest suite for FastAPI sidecar and client SDK/CLI
-	@PYTHONPATH=api:client pytest -v api/tests client/tests
+test-api: ## Run pytest suite for server/ FastAPI and api/ SDK/CLI
+	@PYTHONPATH=server:api pytest -v server/tests api/tests
 
 test-all: ## Run Debian 13 Docker script validation
 	@bash $(TESTS_DIR)/test_in_docker.sh all

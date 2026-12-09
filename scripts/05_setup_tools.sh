@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
-TOOLS_SRC_DIR="${REPO_DIR}/files/tools"
+TOOLS_SRC_DIR="${REPO_DIR}/api/bin"
 TOOLS_DST_DIR="/usr/local/sbin"
 ENV_DST_DIR="/etc/lps-openvpn"
 
@@ -17,7 +17,7 @@ if [ -f "${REPO_DIR}/config.env" ]; then
     source "${REPO_DIR}/config.env"
 fi
 
-COMPOSE_FILE="${COMPOSE_FILE:-files/docker-compose.yaml}"
+COMPOSE_FILE="${COMPOSE_FILE:-server/docker-compose.yaml}"
 if [[ "${COMPOSE_FILE}" = /* ]]; then
     COMPOSE_SRC="${COMPOSE_FILE}"
 else
@@ -85,15 +85,15 @@ LDAP_USER_FILTER=${LDAP_USER_FILTER:-(objectClass=posixAccount)}
 EOF
 chmod 0600 "${ENV_DST_DIR}/.env"
 
-# 3. Install shared openvpn_client library to /usr/local/lib/lps-openvpn
+# 3. Install shared openvpn_api library to /usr/local/lib/lps-openvpn
 LIB_DST_DIR="/usr/local/lib/lps-openvpn"
-if [ -d "${REPO_DIR}/client/openvpn_client" ]; then
+if [ -d "${REPO_DIR}/api/openvpn_api" ]; then
     mkdir -p "${LIB_DST_DIR}"
-    rm -rf "${LIB_DST_DIR}/openvpn_client"
-    cp -r "${REPO_DIR}/client/openvpn_client" "${LIB_DST_DIR}/openvpn_client"
-    find "${LIB_DST_DIR}/openvpn_client" -type d -exec chmod 0755 {} +
-    find "${LIB_DST_DIR}/openvpn_client" -type f -exec chmod 0644 {} +
-    echo "   + Installed library: ${LIB_DST_DIR}/openvpn_client"
+    rm -rf "${LIB_DST_DIR}/openvpn_client" "${LIB_DST_DIR}/openvpn_api"
+    cp -r "${REPO_DIR}/api/openvpn_api" "${LIB_DST_DIR}/openvpn_api"
+    find "${LIB_DST_DIR}/openvpn_api" -type d -exec chmod 0755 {} +
+    find "${LIB_DST_DIR}/openvpn_api" -type f -exec chmod 0644 {} +
+    echo "   + Installed library: ${LIB_DST_DIR}/openvpn_api"
 fi
 
 # 4. Deploy executable CLI tools

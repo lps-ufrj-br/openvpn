@@ -21,7 +21,7 @@ OPENVPN_PROTO="${OPENVPN_PROTO:-udp}"
 OPENVPN_PORT="${OPENVPN_PORT:-3000}"
 NFS_MOUNT_POINT="${NFS_MOUNT_POINT:-/mnt/market_place}"
 OPENVPN_VOLUME_DIR="${OPENVPN_VOLUME_DIR:-${NFS_MOUNT_POINT}/volumes/openvpn}"
-COMPOSE_FILE="${COMPOSE_FILE:-files/docker-compose.yaml}"
+COMPOSE_FILE="${COMPOSE_FILE:-server/docker-compose.yaml}"
 FORCE_INIT="${FORCE_INIT:-false}"
 
 if [ "${1:-}" = "--force" ]; then

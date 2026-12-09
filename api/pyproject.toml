@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openvpn-api"
+version = "1.0.0"
+description = "Portable Python SDK and Typer/Rich CLIs (vpn-user, vpn-backup) for the LPS/UFRJ OpenVPN REST Server"
+requires-python = ">=3.9"
+dependencies = [
+    "httpx>=0.25.0",
+    "pydantic>=2.0.0",
+    "typer>=0.9.0",
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+vpn-user = "openvpn_api.cli:app"
+vpn-backup = "openvpn_api.backup_cli:app"
+ovpn-cli = "openvpn_api.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["openvpn_api*"]

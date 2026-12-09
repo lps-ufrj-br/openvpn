@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""
+vpn-user: Local & Remote REST CLI for the LPS / UFRJ OpenVPN Server.
+Talks to `openvpn-api` via HTTP/REST (Mode 1: http://127.0.0.1:8080 from /etc/lps-openvpn/.env,
+Mode 2: --url / OPENVPN_API_URL externally).
+Powered by openvpn_api (Typer + Rich + Pydantic + httpx + typing).
+"""
+
+import sys
+from pathlib import Path
+
+# Support running directly from repo (`api/bin/vpn-user`) or installed in `/usr/local/sbin/vpn-user`
+_SCRIPT_PATH = Path(__file__).resolve()
+for _candidate in (
+    _SCRIPT_PATH.parent.parent,
+    Path("/usr/local/lib/lps-openvpn"),
+):
+    if (_candidate / "openvpn_api").is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from openvpn_api.cli import app
+
+if __name__ == "__main__":
+    app.info.name = "vpn-user"
+    app()

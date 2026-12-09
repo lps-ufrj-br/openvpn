@@ -1,35 +1,21 @@
-#!/usr/bin/env python3
-"""
-vpn-backup: Backup (via REST API or local fallback) and local disaster-recovery restore
-for the OpenVPN PKI/config volume (/mnt/market_place/volumes/openvpn).
-Built with Typer, Rich, Pydantic, and typing.
-"""
+from __future__ import annotations
 
 import hashlib
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 import typer
 from pydantic import BaseModel, Field
 from rich.console import Console
 from rich.table import Table
 
-_SCRIPT_PATH = Path(__file__).resolve()
-for _candidate in (
-    _SCRIPT_PATH.parent.parent.parent / "client",
-    Path("/usr/local/lib/lps-openvpn"),
-):
-    if (_candidate / "openvpn_client").is_dir() and str(_candidate) not in sys.path:
-        sys.path.insert(0, str(_candidate))
-
-from openvpn_client.client import OpenVPNAPIError, OpenVPNClient, load_env_file_defaults
+from openvpn_api.client import OpenVPNAPIError, OpenVPNClient, load_env_file_defaults
 
 app = typer.Typer(
     name="vpn-backup",
@@ -49,8 +35,8 @@ DEFAULT_BACKUP_DIR = Path(
     os.environ.get("OPENVPN_BACKUP_DIR", _ENV_DEFAULTS.get("OPENVPN_BACKUP_DIR", "/mnt/market_place/backups/openvpn"))
 )
 DEFAULT_COMPOSE_PATHS: List[Path] = [
-    Path("files/docker-compose.yaml"),
-    Path("../files/docker-compose.yaml"),
+    Path("server/docker-compose.yaml"),
+    Path("../server/docker-compose.yaml"),
     Path("/etc/lps-openvpn/docker-compose.yaml"),
 ]
 

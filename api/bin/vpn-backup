@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""
+vpn-backup: Backup (via REST API or local fallback) and local disaster-recovery restore
+for the OpenVPN PKI/config volume (/mnt/market_place/volumes/openvpn).
+Powered by openvpn_api (Typer + Rich + Pydantic + httpx + typing).
+"""
+
+import sys
+from pathlib import Path
+
+# Support running directly from repo (`api/bin/vpn-backup`) or installed in `/usr/local/sbin/vpn-backup`
+_SCRIPT_PATH = Path(__file__).resolve()
+for _candidate in (
+    _SCRIPT_PATH.parent.parent,
+    Path("/usr/local/lib/lps-openvpn"),
+):
+    if (_candidate / "openvpn_api").is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from openvpn_api.backup_cli import app
+
+if __name__ == "__main__":
+    app.info.name = "vpn-backup"
+    app()

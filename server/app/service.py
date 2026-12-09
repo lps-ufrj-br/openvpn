@@ -229,7 +229,12 @@ class OpenVPNService:
         return records
 
     def _fetch_all_records(self) -> List[ClientRecord]:
-        res = self._run_tool(["ovpn_listclients"])
+        try:
+            res = self._run_tool(["ovpn_listclients"])
+        except FileNotFoundError:
+            if (self.pki_dir / "index.txt").is_file():
+                return self._parse_index_txt()
+            raise PKIExecutionError("ovpn_listclients binary not found and pki/index.txt is missing.")
         stderr_lower = res.stderr.lower()
         gnu_date_err = "invalid option" in stderr_lower or "unrecognized option" in stderr_lower
         if res.returncode == 0 and not gnu_date_err:
@@ -247,6 +252,39 @@ class OpenVPNService:
             )
         return clean
 
+    def _is_ca_key_encrypted(self) -> bool:
+        ca_key = self.pki_dir / "private" / "ca.key"
+        if not ca_key.is_file():
+            return False
+        try:
+            header = "\n".join(ca_key.read_text(encoding="utf-8", errors="ignore").splitlines()[:5])
+            return "ENCRYPTED" in header.upper()
+        except OSError:
+            return False
+
+    @staticmethod
+    def _is_ca_passphrase_error(err_msg: str) -> bool:
+        lower = err_msg.lower()
+        return any(
+            token in lower
+            for token in (
+                "unable to load ca private key",
+                "could not find ca private key",
+                "bad decrypt",
+                "bad password read",
+                "while reading strings",
+            )
+        )
+
+    def _ensure_ca_passphrase_if_encrypted(self, ca_passphrase: Optional[str]) -> None:
+        if self._is_ca_key_encrypted() and not ca_passphrase:
+            raise OpenVPNServiceError(
+                "CA private key (/etc/openvpn/pki/private/ca.key) is encrypted, "
+                "but OPENVPN_CA_PASS is not configured and no X-CA-Passphrase header was provided.",
+                error_code="INVALID_CA_PASSPHRASE",
+                status_code=400,
+            )
+
     def _cleanup_stale_pki_files(self, username: str) -> None:
         for rel in (
             self.pki_dir / "reqs" / f"{username}.req",
@@ -262,6 +300,8 @@ class OpenVPNService:
         password_length: int,
         ca_passphrase: Optional[str],
     ) -> ClientCreateResponse:
+        self._ensure_ca_passphrase_if_encrypted(ca_passphrase)
+
         client_pw = generate_random_password(password_length)
         env: Dict[str, str] = {"EASYRSA_PASSOUT": f"pass:{client_pw}"}
         if ca_passphrase:
@@ -269,8 +309,10 @@ class OpenVPNService:
 
         res = self._run_tool(["easyrsa", "--batch", "build-client-full", username], extra_env=env)
         if res.returncode != 0:
+            # Remove orphaned .req/.key files left if gen-req succeeded before sign-req failed
+            self._cleanup_stale_pki_files(username)
             err_msg = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-            if "unable to load CA private key" in err_msg or "bad decrypt" in err_msg:
+            if self._is_ca_passphrase_error(err_msg):
                 raise OpenVPNServiceError(
                     "Invalid or missing CA passphrase. Set OPENVPN_CA_PASS or send X-CA-Passphrase header.",
                     error_code="INVALID_CA_PASSPHRASE",
@@ -368,6 +410,8 @@ class OpenVPNService:
                     f"Client '{clean}' has an existing {existing.value} certificate record. "
                     f"Use POST /clients/{clean}/recreate to issue a fresh certificate."
                 )
+            # Clean up any orphaned .req/.key left by an earlier failed signing attempt
+            self._cleanup_stale_pki_files(clean)
             return self._build_and_export(clean, password_length, ca_passphrase)
 
     def recreate_client(
@@ -383,12 +427,19 @@ class OpenVPNService:
             prev_revoked = False
 
             if prev == ClientStatus.VALID:
+                self._ensure_ca_passphrase_if_encrypted(ca_passphrase)
                 env: Dict[str, str] = {}
                 if ca_passphrase:
                     env["EASYRSA_PASSIN"] = f"pass:{ca_passphrase}"
                 rev = self._run_tool(["ovpn_revokeclient", clean, "remove"], extra_env=env)
                 if rev.returncode != 0:
                     err_msg = rev.stderr.strip() or rev.stdout.strip() or f"exit code {rev.returncode}"
+                    if self._is_ca_passphrase_error(err_msg):
+                        raise OpenVPNServiceError(
+                            "Invalid or missing CA passphrase. Set OPENVPN_CA_PASS or send X-CA-Passphrase header.",
+                            error_code="INVALID_CA_PASSPHRASE",
+                            status_code=400,
+                        )
                     raise PKIExecutionError(f"Failed to revoke previous certificate for '{clean}': {err_msg}")
                 prev_revoked = True
             elif prev in (ClientStatus.REVOKED, ClientStatus.EXPIRED):
@@ -478,6 +529,7 @@ class OpenVPNService:
                     self._cleanup_stale_pki_files(clean)
                 return RevokeResponse(username=clean, revoked=True, removed_files=remove)
 
+            self._ensure_ca_passphrase_if_encrypted(ca_passphrase)
             args = ["ovpn_revokeclient", clean]
             if remove:
                 args.append("remove")
@@ -485,6 +537,12 @@ class OpenVPNService:
             res = self._run_tool(args, extra_env=env)
             if res.returncode != 0:
                 err_msg = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+                if self._is_ca_passphrase_error(err_msg):
+                    raise OpenVPNServiceError(
+                        "Invalid or missing CA passphrase. Set OPENVPN_CA_PASS or send X-CA-Passphrase header.",
+                        error_code="INVALID_CA_PASSPHRASE",
+                        status_code=400,
+                    )
                 raise PKIExecutionError(f"ovpn_revokeclient failed for '{clean}': {err_msg}")
             return RevokeResponse(username=clean, revoked=True, removed_files=remove)
 
