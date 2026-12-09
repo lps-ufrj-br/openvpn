@@ -61,15 +61,16 @@ Loaded automatically from `../config.env` when using the repository `Makefile`:
 From the repository root (recommended — loads `config.env` automatically):
 
 ```bash
-# Build and start both openvpn and openvpn-api
+# Build and start openvpn + openvpn-api (Compose only recreates changed containers)
 make up
-
-# Rebuild/restart only the REST API sidecar
-make server-up
 
 # View status and logs
 make status
-make server-logs
+make logs
+
+# Restart or stop the stack
+make restart
+make down
 ```
 
 Or directly inside `server/` (with env vars exported):

@@ -60,11 +60,11 @@ Run the end-to-end interactive installer on `vpn-server` (configures `config.env
 sudo make install
 ```
 
-Update configuration or rebuild the REST server later:
+Update configuration, tools, or containers later:
 
 ```bash
-make configure-env
-sudo make setup-tools && make server-up
+make config
+sudo make tools && make up
 ```
 
 ---
@@ -74,9 +74,10 @@ sudo make setup-tools && make server-up
 ```bash
 # Docker stack (server/)
 make up               # Build & start openvpn + openvpn-api
-make server-up        # Rebuild & start only openvpn-api
-make server-logs      # Follow openvpn-api logs
+make down             # Stop & remove containers
+make restart          # Restart containers
 make status           # Show container status
+make logs             # Follow container logs
 
 # Local CLI (api/)
 vpn-user health
@@ -96,8 +97,8 @@ For full Python SDK (`from openvpn_api import OpenVPNClient`) and CLI documentat
 
 ```bash
 # FastAPI server + Python SDK + Typer CLI unit tests
-make test-api
+make test
 
 # Debian 13 provisioning script validation in Docker
-make test-all
+bash tests/test_in_docker.sh all
 ```

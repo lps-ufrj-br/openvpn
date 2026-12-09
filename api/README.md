@@ -31,7 +31,7 @@ api/
 From the repository root on `vpn-server`:
 
 ```bash
-sudo make setup-tools
+sudo make tools
 ```
 
 This installs Debian's `python3-{typer,rich,pydantic,httpx,ldap3}` packages, deploys `openvpn_api` to `/usr/local/lib/lps-openvpn/openvpn_api`, installs `/usr/local/sbin/vpn-user` and `/usr/local/sbin/vpn-backup`, and saves connection defaults to `/etc/lps-openvpn/.env` (`chmod 0600`).
